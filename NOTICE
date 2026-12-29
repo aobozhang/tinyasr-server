@@ -1,0 +1,25 @@
+tinyasr-server
+Copyright (C) 2026 aobozhang
+
+This program is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version. See LICENSE for the full license text.
+
+Source: https://github.com/aobozhang/tinyasr-server
+
+Third-party components
+---------------------
+
+- TinyASR (https://github.com/dkaraush/tinyasr), licensed GPL-3.0-or-later.
+  Vendored as `vendor/TinyASR` and `vendor/TinyASRGPU` from TinyASR revision
+  fe093cb214523821999dc66caca0a5ba0d87c07e (the snapshot vendored by
+  https://github.com/pfrankov/whisper-server, ABI 11). Their LICENSE files are kept alongside
+  the sources.
+
+- Rust crate dependencies listed in Cargo.lock are distributed under their respective licenses
+  (predominantly MIT / Apache-2.0 / BSD / ISC). Run `cargo metadata` or visit each crate on
+  crates.io for the exact license text.
+
+- Model assets (`en-ru-uk.tzf`, `ja.tzf`, `ko.tzf`, other `<pack>.tzf` packs, `silero_vad.onnx`,
+  `tinylid.bin`) are downloaded from the TinyASR model repository at runtime and remain subject
+  to their upstream licenses. They are not part of this source repository.
