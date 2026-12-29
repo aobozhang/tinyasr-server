@@ -15,6 +15,10 @@ cargo build --release
 # target/release/tinyasr-server(.exe)
 ```
 
+Prebuilt binaries are published on GitHub Releases:
+<https://github.com/aobozhang/tinyasr-server/releases> (Linux x86_64/aarch64, macOS arm64,
+Windows x86_64; model assets are not bundled and download on first use).
+
 Rust produces one native binary per target triple (not one universal file):
 
 - Linux x86_64 (the NUC8 / Docker target): build on Linux or with `cargo build --release` in WSL.

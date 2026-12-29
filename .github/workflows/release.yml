@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            name: tinyasr-server-linux-x86_64
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            name: tinyasr-server-linux-aarch64
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            name: tinyasr-server-macos-arm64
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            name: tinyasr-server-windows-x86_64
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/tinyasr-server" dist/
+          strip dist/tinyasr-server || true
+          cp LICENSE NOTICE README.md dist/
+          tar -czf "${{ matrix.name }}.tar.gz" -C dist .
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/tinyasr-server.exe" dist/
+          Copy-Item LICENSE, NOTICE, README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath "${{ matrix.name }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          body: |
+            Prebuilt `tinyasr-server` binaries (Rust).
+
+            - Linux x86_64 / aarch64, macOS arm64, Windows x86_64
+            - Model assets are not bundled: the server downloads and SHA-256-verifies the base
+              assets and language packs on first use into `--models DIR` (default `./models`).
+              For the full Docker setup use the repository's `Dockerfile` / `docker-compose.yml`.
+            - License: GPL-3.0-or-later (see LICENSE and NOTICE).
+          files: assets/*
