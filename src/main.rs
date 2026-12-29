@@ -1,7 +1,11 @@
 mod assets;
 mod audio;
+mod log;
 mod subtitles;
 mod translate;
+
+use log::{log_debug as debug, log_error as error, log_info as info, log_warn as warn};
+use std::time::Instant;
 
 use axum::{
     Json, Router,
@@ -55,9 +59,13 @@ impl PackManager {
         let tick = cache.tick;
         if let Some((models, last_used)) = cache.entries.get_mut(&pack.name) {
             *last_used = tick;
+            debug!("pack cache hit: {}", pack.name);
             return Ok(models.clone());
         }
+        let started = Instant::now();
+        info!("loading pack {} ({} languages)", pack.name, pack.languages.len());
         let bytes = assets::ensure_pack(&self.dir, &self.catalog.revision, pack, &self.client).await?;
+        debug!("pack {} on disk ({} bytes)", pack.name, bytes.len());
         let vad = self.vad.clone();
         let threads = self.threads;
         let models = tokio::task::spawn_blocking(move || -> Result<Models, String> {
@@ -76,6 +84,7 @@ impl PackManager {
                 .map(|(name, _)| name.clone());
             match oldest {
                 Some(name) => {
+                    info!("evicting least-recently-used pack {name}");
                     cache.entries.remove(&name);
                 }
                 None => break,
@@ -83,6 +92,11 @@ impl PackManager {
         }
         let models = Arc::new(models);
         cache.entries.insert(pack.name.clone(), (models.clone(), tick));
+        info!(
+            "pack {} ready in {:.2}s",
+            pack.name,
+            started.elapsed().as_secs_f32()
+        );
         Ok(models)
     }
 }
@@ -99,6 +113,7 @@ struct AppState {
 
 #[tokio::main]
 async fn main() {
+    log::init();
     let config = match parse_args() {
         Ok(Some(config)) => config,
         Ok(None) => return,
@@ -159,6 +174,26 @@ async fn main() {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    let translate_cfg = translator.config().clone();
+    info!(
+        "user={}",
+        std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "unknown".into())
+    );
+    info!(
+        "config: host={} port={} models={} threads={} default_model={} max_packs={} auth={} translate={} model={} default_target={}",
+        config.host,
+        config.port,
+        config.models_dir.display(),
+        config.threads,
+        config.default_model,
+        max_packs,
+        if api_key.is_some() { "bearer" } else { "none" },
+        if translate_cfg.is_configured() { "on" } else { "off" },
+        translate_cfg.model,
+        if translate_cfg.default_target.is_empty() { "none" } else { &translate_cfg.default_target },
+    );
     let state = AppState {
         packs: Arc::new(packs),
         lid: Arc::new(lid),
@@ -184,15 +219,16 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    eprintln!(
-        "tinyasr-server {VERSION} listening on http://{address} (models: {}, packs: {pack_count}, languages: {language_count}, max resident: {resident_limit})",
+    info!(
+        "tinyasr-server {VERSION} listening on http://{address} (models: {}, packs: {pack_count}, languages: {language_count}, max resident: {resident_limit}, log_level={})",
         config.models_dir.display(),
+        if log::enabled(log::DEBUG) { "debug" } else { "info" },
     );
     if let Err(error) = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
     {
-        eprintln!("tinyasr-server: server error: {error}");
+        error!("server error: {error}");
         std::process::exit(1);
     }
 }
@@ -273,7 +309,8 @@ fn print_help() {
          \x20 WHISPER_TRANSLATE_API_KEY       Bearer token for the translation endpoint\n\
          \x20 WHISPER_TRANSLATE_MODEL         Chat model for translation (default deepseek-flash)\n\
          \x20 WHISPER_TRANSLATE_REASONING_EFFORT  reasoning_effort sent with each request (default none)\n\
-         \x20 WHISPER_TRANSLATE_TIMEOUT_SECONDS   Per-request timeout (default 120)\n\n\
+         \x20 WHISPER_TRANSLATE_TIMEOUT_SECONDS   Per-request timeout (default 120)\n\
+         \x20 LOG_LEVEL / RUST_LOG             error | warn | info (default) | debug\n\n\
          Endpoints:\n\
          \x20 GET  /health\n\
          \x20 GET  /v1/models\n\
@@ -504,13 +541,34 @@ async fn handle_transcription(
     multipart: Multipart,
     forced_target: Option<&str>,
 ) -> Response {
+    let request_started = Instant::now();
+    let endpoint = if forced_target.is_some() {
+        "/v1/audio/translations"
+    } else {
+        "/v1/audio/transcriptions"
+    };
     if let Some(response) = check_auth(&state, &headers) {
+        warn!("{endpoint}: unauthorized request");
         return response;
     }
     let upload = match parse_multipart(multipart).await {
         Ok(upload) => upload,
-        Err(response) => return response,
+        Err(response) => {
+            warn!("{endpoint}: bad request (multipart)");
+            return response;
+        }
     };
+    info!(
+        "{endpoint}: {} bytes, model={} language={} target={} format={}",
+        upload.bytes.len(),
+        upload.model.as_deref().unwrap_or(&state.default_model),
+        upload.language.as_deref().unwrap_or("auto"),
+        upload
+            .target_language
+            .as_deref()
+            .unwrap_or(if forced_target == Some("en") { "en" } else { "default" }),
+        upload.format
+    );
     if upload.stream {
         return api_error(StatusCode::BAD_REQUEST, "streaming is not supported");
     }
@@ -544,10 +602,16 @@ async fn handle_transcription(
     }
     let samples = Arc::new(match audio::decode(&upload.bytes) {
         Ok(samples) => samples,
-        Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
+        Err(error) => {
+            warn!("{endpoint}: audio decode failed: {error}");
+            return api_error(StatusCode::BAD_REQUEST, error);
+        }
     });
     drop(upload.bytes);
+    let audio_seconds = samples.len() as f32 / audio::SAMPLE_RATE as f32;
+    debug!("decoded {audio_seconds:.1}s of audio");
     let language_code: String = if is_auto_language(upload.language.as_deref()) {
+        let detect_started = Instant::now();
         let lid = state.lid.clone();
         let catalog = state.packs.catalog.clone();
         let audio_samples = samples.clone();
@@ -556,8 +620,15 @@ async fn handle_transcription(
         })
         .await;
         match detected {
-            Ok(Some(language)) => language,
+            Ok(Some(language)) => {
+                info!(
+                    "auto-detected language: {language} ({:.0} ms)",
+                    detect_started.elapsed().as_secs_f32() * 1000.0
+                );
+                language
+            }
             Ok(None) => {
+                warn!("{endpoint}: could not detect spoken language");
                 return api_error(
                     StatusCode::BAD_REQUEST,
                     "could not detect the spoken language; pass language explicitly (GET /v1/languages lists the codes)",
@@ -586,13 +657,18 @@ async fn handle_transcription(
         Some((_, pack)) => pack.clone(),
         None => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "language catalog mismatch"),
     };
+    let wait_started = Instant::now();
     let permit = match state.transcription.clone().acquire_owned().await {
         Ok(permit) => permit,
         Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "server is shutting down"),
     };
+    if wait_started.elapsed().as_secs() >= 1 {
+        info!("waited {:.1}s for the transcription slot", wait_started.elapsed().as_secs_f32());
+    }
     let models = match state.packs.pack(&pack).await {
         Ok(models) => models,
         Err(error) => {
+            warn!("{endpoint}: could not prepare pack {}: {error}", pack.name);
             return api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("Could not prepare TinyASR pack '{}': {error}", pack.name),
@@ -600,6 +676,7 @@ async fn handle_transcription(
         }
     };
     let beam = beam_for(upload.model.as_deref().unwrap_or(&state.default_model));
+    let transcription_started = Instant::now();
     let audio_samples = samples.clone();
     let language_for_transcription = language_code.clone();
     let transcribed = tokio::task::spawn_blocking(
@@ -620,15 +697,26 @@ async fn handle_transcription(
     drop(permit);
     let (pieces, detected_language, duration) = match transcribed {
         Ok(Ok(result)) => result,
-        Ok(Err(error)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+        Ok(Err(error)) => {
+            error!("{endpoint}: transcription failed: {error}");
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, error);
+        }
         Err(error) => {
+            error!("{endpoint}: transcription task failed: {error}");
             return api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("transcription task failed: {error}"),
             );
         }
     };
+    let transcribe_seconds = transcription_started.elapsed().as_secs_f32();
     let mut cues: Vec<Cue> = subtitles::cues_from_words(&pieces);
+    info!(
+        "transcribed {duration:.1}s -> {} cues in {transcribe_seconds:.1}s ({:.1}x realtime) [pack={} beam={beam} language={language_code}]",
+        cues.len(),
+        if transcribe_seconds > 0.001 { duration / transcribe_seconds } else { 0.0 },
+        pack.name,
+    );
     // Translating into the language the audio is already in is a no-op.
     let target = match target {
         Some(value)
@@ -639,9 +727,18 @@ async fn handle_transcription(
         other => other,
     };
     if let Some(target) = target {
+        info!(
+            "translating {} cues from {} to {target} via {} ({})",
+            cues.len(),
+            assets::base_language(&detected_language),
+            state.translator.config().model,
+            state.translator.config().base_url,
+        );
+        let translate_started = Instant::now();
         let texts = match state.translator.translate(&cues, &target).await {
             Ok(texts) => texts,
             Err(error) => {
+                warn!("{endpoint}: translation to {target} failed: {error}");
                 return api_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     format!("Translation failed: {error}"),
@@ -651,8 +748,15 @@ async fn handle_transcription(
         for (cue, text) in cues.iter_mut().zip(texts) {
             cue.text = subtitles::wrap_lines(&text, subtitles::WRAP_CHARS);
         }
+        info!(
+            "translated {} cues to {target} in {:.2}s",
+            cues.len(),
+            translate_started.elapsed().as_secs_f32()
+        );
+    } else if forced_target.is_some() {
+        debug!("source is already English; skipping translation");
     }
-    match format {
+    let response = match format {
         Format::Srt => {
             text_response("application/x-subrip; charset=utf-8", subtitles::format_srt(&cues))
         }
@@ -665,7 +769,12 @@ async fn handle_transcription(
             duration,
         ))
         .into_response(),
-    }
+    };
+    info!(
+        "{endpoint}: done in {:.2}s",
+        request_started.elapsed().as_secs_f32()
+    );
+    response
 }
 
 async fn shutdown_signal() {

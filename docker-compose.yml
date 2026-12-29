@@ -1,6 +1,10 @@
 services:
   tinyasr-server:
-    build: .
+    build:
+      context: .
+      args:
+        IMAGE_REGISTRY: ${IMAGE_REGISTRY:-docker.1ms.run/library/}
+        APT_MIRROR: ${APT_MIRROR:-mirrors.aliyun.com}
     image: tinyasr-server:0.1.0
     container_name: tinyasr-server
     restart: unless-stopped

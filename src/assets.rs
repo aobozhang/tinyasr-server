@@ -172,7 +172,7 @@ async fn download_gz(
     let url = format!(
         "https://raw.githubusercontent.com/dkaraush/tinyasr/{revision}/models/{name}.gz"
     );
-    eprintln!("models: downloading {name} ...");
+    crate::log::log_info!("downloading model asset {name}");
     let gz = client
         .get(&url)
         .send()

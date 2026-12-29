@@ -1,16 +1,28 @@
 # syntax=docker/dockerfile:1
+# Base images and apt use domestic mirrors by default; override with
+# --build-arg IMAGE_REGISTRY=library/ --build-arg APT_MIRROR=deb.debian.org for official sources.
+ARG IMAGE_REGISTRY=docker.1ms.run/library/
+ARG APT_MIRROR=mirrors.aliyun.com
 
-FROM rust:1.91-slim-bookworm AS build
+FROM ${IMAGE_REGISTRY}rust:1.91-slim-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY vendor ./vendor
 COPY src ./src
 RUN cargo build --release --locked
 
-FROM debian:bookworm-slim AS runtime
+FROM ${IMAGE_REGISTRY}debian:bookworm-slim AS runtime
+ARG APT_MIRROR
 # WAV audio is decoded natively; build with --build-arg WITH_FFMPEG=1 to also accept mp3/m4a/flac/ogg.
 ARG WITH_FFMPEG=0
-RUN apt-get update \
+RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+        sed -i -e "s|deb.debian.org|${APT_MIRROR}|g" -e "s|security.debian.org|${APT_MIRROR}|g" \
+            /etc/apt/sources.list.d/debian.sources; \
+    elif [ -f /etc/apt/sources.list ]; then \
+        sed -i -e "s|deb.debian.org|${APT_MIRROR}|g" -e "s|security.debian.org|${APT_MIRROR}|g" \
+            /etc/apt/sources.list; \
+    fi \
+    && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
     && if [ "$WITH_FFMPEG" = "1" ]; then apt-get install -y --no-install-recommends ffmpeg; fi \
     && rm -rf /var/lib/apt/lists/*

@@ -64,6 +64,7 @@ languages download once from `raw.githubusercontent.com`, or can be pre-copied i
 | `WHISPER_TRANSLATE_MODEL` | `deepseek-flash` | chat model |
 | `WHISPER_TRANSLATE_REASONING_EFFORT` | `none` | sent as `reasoning_effort` (DeepSeek needs `none` to skip thinking mode) |
 | `WHISPER_TRANSLATE_TIMEOUT_SECONDS` | `120` | per-request timeout |
+| `LOG_LEVEL` / `RUST_LOG` | `info` | `error` / `warn` / `info` / `debug`; logs go to stderr (`docker logs tinyasr-server`). Info logs one line per request (bytes/model/language/format), auto-detected language, pack loads/evictions, transcription speed, translation timing and total duration |
 
 ## HTTP API
 
@@ -112,6 +113,10 @@ The image builds from source on the host architecture (amd64 on the NUC8, arm64 
 Silicon). The default runtime image is ~157 MB and decodes WAV natively; add
 `--build-arg WITH_FFMPEG=1` (adds ~550 MB, mostly codec libraries) to also accept
 mp3/m4a/flac/ogg uploads in the container.
+
+Base images and Debian apt default to domestic mirrors (`docker.1ms.run/library/`,
+`mirrors.aliyun.com`); override with `IMAGE_REGISTRY=library/` and `APT_MIRROR=deb.debian.org`
+(compose reads both from the environment / `.env`).
 
 ## Limitations
 
