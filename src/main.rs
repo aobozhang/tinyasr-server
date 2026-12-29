@@ -659,9 +659,12 @@ async fn handle_transcription(
         Format::Vtt => text_response("text/vtt; charset=utf-8", subtitles::format_vtt(&cues)),
         Format::Text => text_response("text/plain; charset=utf-8", subtitles::plain_text(&cues)),
         Format::Json => Json(json!({"text": subtitles::plain_text(&cues)})).into_response(),
-        Format::VerboseJson => {
-            Json(subtitles::verbose_json(&cues, &detected_language, duration)).into_response()
-        }
+        Format::VerboseJson => Json(subtitles::verbose_json(
+            &cues,
+            assets::base_language(&detected_language),
+            duration,
+        ))
+        .into_response(),
     }
 }
 
