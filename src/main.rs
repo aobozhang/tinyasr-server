@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Multipart, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -25,7 +26,9 @@ use translate::{TranslationConfig, Translator};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_MODEL: &str = "tinyasr";
-const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+// One hour of 16 kHz mono s16 WAV is ~115 MB; the WhisperSubs plugin splits longer audio
+// into one-hour pieces, and a 256 MB cap keeps direct oversized uploads from exhausting RAM.
+const MAX_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
 
 struct Config {
     host: String,
@@ -62,20 +65,7 @@ impl PackManager {
             debug!("pack cache hit: {}", pack.name);
             return Ok(models.clone());
         }
-        let started = Instant::now();
-        info!("loading pack {} ({} languages)", pack.name, pack.languages.len());
-        let bytes = assets::ensure_pack(&self.dir, &self.catalog.revision, pack, &self.client).await?;
-        debug!("pack {} on disk ({} bytes)", pack.name, bytes.len());
-        let vad = self.vad.clone();
-        let threads = self.threads;
-        let models = tokio::task::spawn_blocking(move || -> Result<Models, String> {
-            let mut loaded = Models::load(Files { asr: &bytes, vad: &vad })
-                .map_err(|error| error.to_string())?;
-            loaded.set_threads(threads);
-            Ok(loaded)
-        })
-        .await
-        .map_err(|error| format!("model load task failed: {error}"))??;
+        // Evict before loading so the new pack never adds one more resident model on top of a full cache.
         while cache.entries.len() >= self.max_packs.max(1) && !cache.entries.is_empty() {
             let oldest = cache
                 .entries
@@ -90,6 +80,20 @@ impl PackManager {
                 None => break,
             }
         }
+        let started = Instant::now();
+        info!("loading pack {} ({} languages)", pack.name, pack.languages.len());
+        let bytes = assets::ensure_pack(&self.dir, &self.catalog.revision, pack, &self.client).await?;
+        debug!("pack {} on disk ({} bytes)", pack.name, bytes.len());
+        let vad = self.vad.clone();
+        let threads = self.threads;
+        let models = tokio::task::spawn_blocking(move || -> Result<Models, String> {
+            let mut loaded = Models::load(Files { asr: &bytes, vad: &vad })
+                .map_err(|error| error.to_string())?;
+            loaded.set_threads(threads);
+            Ok(loaded)
+        })
+        .await
+        .map_err(|error| format!("model load task failed: {error}"))??;
         let models = Arc::new(models);
         cache.entries.insert(pack.name.clone(), (models.clone(), tick));
         info!(
@@ -108,12 +112,16 @@ struct AppState {
     translator: Arc<Translator>,
     api_key: Option<String>,
     default_model: String,
-    transcription: Arc<tokio::sync::Semaphore>,
+    /// One audio request in flight at a time: upload buffering, decoding, language detection,
+    /// transcription and translation all happen under this permit, so peak memory is bounded by
+    /// one request instead of N concurrent uploads.
+    requests: Arc<tokio::sync::Semaphore>,
 }
 
 #[tokio::main]
 async fn main() {
     log::init();
+    audio::cleanup_stale_temp_files();
     let config = match parse_args() {
         Ok(Some(config)) => config,
         Ok(None) => return,
@@ -200,7 +208,7 @@ async fn main() {
         translator: Arc::new(translator),
         api_key,
         default_model: config.default_model.clone(),
-        transcription: Arc::new(tokio::sync::Semaphore::new(1)),
+        requests: Arc::new(tokio::sync::Semaphore::new(1)),
     };
     let app = Router::new()
         .route("/", get(root))
@@ -385,7 +393,7 @@ fn check_auth(state: &AppState, headers: &HeaderMap) -> Option<Response> {
 }
 
 struct Upload {
-    bytes: Vec<u8>,
+    bytes: Bytes,
     language: Option<String>,
     format: String,
     model: Option<String>,
@@ -396,7 +404,7 @@ struct Upload {
 
 async fn parse_multipart(mut multipart: Multipart) -> Result<Upload, Response> {
     let mut upload = Upload {
-        bytes: Vec::new(),
+        bytes: Bytes::new(),
         language: None,
         format: "json".into(),
         model: None,
@@ -415,8 +423,7 @@ async fn parse_multipart(mut multipart: Multipart) -> Result<Upload, Response> {
             upload.bytes = field
                 .bytes()
                 .await
-                .map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("could not read file: {e}")))?
-                .to_vec();
+                .map_err(|e| api_error(StatusCode::BAD_REQUEST, format!("could not read file: {e}")))?;
             got_file = true;
             continue;
         }
@@ -551,6 +558,15 @@ async fn handle_transcription(
         warn!("{endpoint}: unauthorized request");
         return response;
     }
+    // Acquire BEFORE reading the body: gate upload buffering, decoding and transcription together.
+    let wait_started = Instant::now();
+    let _request_slot = match state.requests.clone().acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "server is shutting down"),
+    };
+    if wait_started.elapsed().as_secs() >= 1 {
+        info!("{endpoint}: waited {:.1}s for the request slot", wait_started.elapsed().as_secs_f32());
+    }
     let upload = match parse_multipart(multipart).await {
         Ok(upload) => upload,
         Err(response) => {
@@ -657,14 +673,6 @@ async fn handle_transcription(
         Some((_, pack)) => pack.clone(),
         None => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "language catalog mismatch"),
     };
-    let wait_started = Instant::now();
-    let permit = match state.transcription.clone().acquire_owned().await {
-        Ok(permit) => permit,
-        Err(_) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "server is shutting down"),
-    };
-    if wait_started.elapsed().as_secs() >= 1 {
-        info!("waited {:.1}s for the transcription slot", wait_started.elapsed().as_secs_f32());
-    }
     let models = match state.packs.pack(&pack).await {
         Ok(models) => models,
         Err(error) => {
@@ -694,7 +702,6 @@ async fn handle_transcription(
         },
     )
     .await;
-    drop(permit);
     let (pieces, detected_language, duration) = match transcribed {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {

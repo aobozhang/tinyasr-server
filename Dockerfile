@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Base images and apt use domestic mirrors by default; override with
 # --build-arg IMAGE_REGISTRY=library/ --build-arg APT_MIRROR=deb.debian.org for official sources.
 ARG IMAGE_REGISTRY=docker.1ms.run/library/

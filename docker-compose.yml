@@ -2,20 +2,36 @@ services:
   tinyasr-server:
     build:
       context: .
+      # Host network avoids slow/broken bridge NAT on some cloud hosts (e.g. Tencent Lighthouse).
+      network: host
       args:
         IMAGE_REGISTRY: ${IMAGE_REGISTRY:-docker.1ms.run/library/}
         APT_MIRROR: ${APT_MIRROR:-mirrors.aliyun.com}
     image: tinyasr-server:0.1.0
     container_name: tinyasr-server
     restart: unless-stopped
+    # Cap RAM so a bad upload is killed and restarted inside the container instead of taking
+    # down Caddy/sshd/docker on the 2 GB host. One 1 h request peaks around 0.6-0.9 GB.
+    mem_limit: 1400m
+    memswap_limit: 1400m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     ports:
-      - "12017:12017"
+      # Set TINYASR_BIND=127.0.0.1 when a reverse proxy (Caddy) fronts the service.
+      - "${TINYASR_BIND:-0.0.0.0}:12017:12017"
     environment:
       WHISPER_API_KEY: ${WHISPER_API_KEY:?set WHISPER_API_KEY in .env}
       WHISPER_TRANSLATE_BASE_URL: ${WHISPER_TRANSLATE_BASE_URL:-https://api.deepseek.com}
       WHISPER_TRANSLATE_MODEL: ${WHISPER_TRANSLATE_MODEL:-deepseek-flash}
       WHISPER_TRANSLATE_API_KEY: ${WHISPER_TRANSLATE_API_KEY:?set WHISPER_TRANSLATE_API_KEY in .env}
       WHISPER_TRANSLATE_TARGET: ${WHISPER_TRANSLATE_TARGET:-}
+      WHISPER_TRANSLATE_TIMEOUT_SECONDS: ${WHISPER_TRANSLATE_TIMEOUT_SECONDS:-120}
+      WHISPER_TRANSLATE_REASONING_EFFORT: ${WHISPER_TRANSLATE_REASONING_EFFORT:-none}
+      TINYASR_MAX_PACKS: ${TINYASR_MAX_PACKS:-2}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
     volumes:
       # Bundled models live in ./models (45 MB). If it is empty the container downloads them
       # on first start (needs access to raw.githubusercontent.com).

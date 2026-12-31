@@ -46,6 +46,9 @@ fn decode_wav(bytes: &[u8]) -> Result<Vec<f32>, String> {
         return Err("WAV: empty or invalid audio data".into());
     }
     let frames = data.len() / frame_bytes;
+    if exceeds_max_seconds(frames, rate) {
+        return Err(format!("audio is longer than {MAX_SECONDS} seconds"));
+    }
     let mut mono = Vec::with_capacity(frames);
     for frame in 0..frames {
         let mut sum = 0f32;
@@ -93,6 +96,25 @@ fn decode_wav(bytes: &[u8]) -> Result<Vec<f32>, String> {
     resample(mono, rate, SAMPLE_RATE)
 }
 
+/// True when `frames` at `rate` Hz last longer than [`MAX_SECONDS`]. Pure, checked before
+/// allocating the decoded buffer so an over-long WAV is refused with a 400 instead of an OOM.
+fn exceeds_max_seconds(frames: usize, rate: u32) -> bool {
+    rate == 0 || frames as f64 / rate as f64 > MAX_SECONDS as f64
+}
+
+/// Removes ffmpeg input files left in the temp directory by a killed process.
+pub fn cleanup_stale_temp_files() {
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("tinyasr-") && name.ends_with(".input") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 fn resample(mono: Vec<f32>, rate: u32, target: u32) -> Result<Vec<f32>, String> {
     if rate == target {
         if mono.len() > MAX_SAMPLES {
@@ -118,6 +140,9 @@ fn resample(mono: Vec<f32>, rate: u32, target: u32) -> Result<Vec<f32>, String> 
 }
 
 fn decode_with_ffmpeg(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+
     let unique = format!(
         "tinyasr-{}-{}.input",
         std::process::id(),
@@ -128,31 +153,87 @@ fn decode_with_ffmpeg(bytes: &[u8]) -> Result<Vec<f32>, String> {
     );
     let path = std::env::temp_dir().join(unique);
     std::fs::write(&path, bytes).map_err(|e| format!("temp file: {e}"))?;
-    let output = std::process::Command::new("ffmpeg")
+    let mut child = match std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(&path)
         .args(["-ac", "1", "-ar", "16000", "-f", "s16le", "-"])
-        .output();
-    let _ = std::fs::remove_file(&path);
-    let output = match output {
-        Ok(output) => output,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err("unsupported audio format: upload a WAV file or install ffmpeg".into());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = std::fs::remove_file(&path);
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Err("unsupported audio format: upload a WAV file or install ffmpeg".into());
+            }
+            return Err(format!("ffmpeg failed to start: {error}"));
         }
-        Err(error) => return Err(format!("ffmpeg failed to start: {error}")),
     };
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("ffmpeg could not decode the audio: {}", detail.trim()));
+    // Read stderr on its own thread so a chatty decoder cannot block the stdout loop.
+    let stderr_reader = child
+        .stderr
+        .take()
+        .map(|mut stderr| std::thread::spawn(move || {
+            let mut detail = Vec::new();
+            let _ = stderr.read_to_end(&mut detail);
+            detail
+        }));
+
+    // Convert stdout to f32 as it arrives and stop at MAX_SAMPLES: a small compressed upload
+    // must not expand an arbitrarily long PCM stream into RAM before the length check.
+    let mut samples: Vec<f32> = Vec::new();
+    let mut carry: Option<u8> = None;
+    let mut too_long = false;
+    if let Some(mut stdout) = child.stdout.take() {
+        let mut buffer = [0u8; 65536];
+        'read: loop {
+            match stdout.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut start = 0;
+                    if let Some(low) = carry.take() {
+                        if samples.len() >= MAX_SAMPLES {
+                            too_long = true;
+                            break 'read;
+                        }
+                        samples.push(i16::from_le_bytes([low, buffer[0]]) as f32 / 32_768.0);
+                        start = 1;
+                    }
+                    let rest = &buffer[start..n];
+                    let even = rest.len() & !1;
+                    if samples.len() + even / 2 > MAX_SAMPLES {
+                        too_long = true;
+                        break 'read;
+                    }
+                    for pair in rest[..even].chunks_exact(2) {
+                        samples.push(i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32_768.0);
+                    }
+                    if even < rest.len() {
+                        carry = Some(rest[even]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
     }
-    let pcm = output.stdout;
-    if pcm.len() / 2 > MAX_SAMPLES {
+    if too_long {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    let _ = std::fs::remove_file(&path);
+    let detail = stderr_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    if too_long {
         return Err(format!("audio is longer than {MAX_SECONDS} seconds"));
     }
-    Ok(pcm
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32_768.0)
-        .collect())
+    let status = status.map_err(|e| format!("ffmpeg wait failed: {e}"))?;
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&detail);
+        return Err(format!("ffmpeg could not decode the audio: {}", detail.trim()));
+    }
+    Ok(samples)
 }
 
 #[cfg(test)]
@@ -201,5 +282,13 @@ mod tests {
     fn rejects_non_wav_without_ffmpeg_friendly_message() {
         let err = decode(b"not audio at all").unwrap_err();
         assert!(err.contains("WAV") || err.contains("ffmpeg"));
+    }
+
+    #[test]
+    fn exceeds_max_seconds_checks_before_allocation() {
+        assert!(!exceeds_max_seconds(SAMPLE_RATE as usize * MAX_SECONDS, SAMPLE_RATE));
+        assert!(exceeds_max_seconds(SAMPLE_RATE as usize * MAX_SECONDS + 1, SAMPLE_RATE));
+        assert!(exceeds_max_seconds(48_000 * (MAX_SECONDS + 1), 48_000));
+        assert!(exceeds_max_seconds(1, 0));
     }
 }

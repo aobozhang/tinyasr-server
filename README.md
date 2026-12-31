@@ -122,11 +122,15 @@ Base images and Debian apt default to domestic mirrors (`docker.1ms.run/library/
 
 - Language packs download on first use into the models directory (needs access to
   `raw.githubusercontent.com`); pre-seed `models/<name>.tzf` for offline use.
-- One transcription at a time (requests wait for the transcription slot); translation runs
-  after the slot is released.
+- One audio request at a time, from upload buffering through translation: concurrent requests
+  wait for the single request slot before their body is read, so peak memory is bounded by one
+  request. Uploads are capped at 256 MB and 7200 seconds of audio; over-long WAVs are rejected
+  from the header before any decoded buffer is allocated.
 - Loaded packs stay in RAM up to `TINYASR_MAX_PACKS` (default 2); switching languages reloads
   from disk (the `.tzf` file is cached, not re-downloaded).
 - No streaming, no diarization, no translation of word-level timestamps.
+- The Docker compose file caps the container at 1400 MB (`mem_limit`) with json-file log
+  rotation, so an unexpected spike restarts the container instead of taking down the host.
 - Translation quality and cost are those of the configured LLM endpoint; the subtitle text is
   sent to that endpoint.
 
